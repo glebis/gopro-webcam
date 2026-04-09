@@ -1,0 +1,121 @@
+#!/bin/bash
+# GoPro Hero 13 Webcam via USB preview stream
+# Workaround for the broken official GoPro Webcam app on macOS Sequoia
+# Uses OpenGoPro API to start a preview stream and displays it via ffplay
+#
+# Usage: gopro-webcam [start|stop|status]
+
+PID_FILE="/tmp/gopro-webcam.pid"
+
+detect_gopro_ip() {
+    # GoPro over USB creates a 172.2x.1xx.0/24 network interface
+    # Camera IP is always .51 on that subnet
+    local subnet
+    subnet=$(ifconfig -a 2>/dev/null | grep "inet 172\.2" | awk '{print $2}' | head -1)
+    if [ -z "$subnet" ]; then
+        echo ""
+        return
+    fi
+    # Replace last octet with 51
+    echo "${subnet%.*}.51"
+}
+
+start() {
+    if [ -f "$PID_FILE" ] && kill -0 "$(cat "$PID_FILE")" 2>/dev/null; then
+        echo "Already running (PID $(cat "$PID_FILE")). Use 'gopro-webcam stop' first."
+        exit 1
+    fi
+
+    # Check dependencies
+    if ! command -v ffplay &> /dev/null; then
+        echo "ffplay not found. Install ffmpeg: brew install ffmpeg"
+        exit 1
+    fi
+
+    # Detect GoPro IP
+    GOPRO_IP=$(detect_gopro_ip)
+    if [ -z "$GOPRO_IP" ]; then
+        echo "GoPro USB network interface not found."
+        echo "Make sure your GoPro is connected via USB-C data cable."
+        exit 1
+    fi
+    GOPRO_API="http://${GOPRO_IP}:8080"
+
+    # Verify GoPro responds
+    if ! curl -s --connect-timeout 3 "${GOPRO_API}/gopro/camera/state" > /dev/null 2>&1; then
+        echo "GoPro detected at ${GOPRO_IP} but not responding."
+        echo "Try disconnecting and reconnecting the USB cable."
+        exit 1
+    fi
+
+    echo "GoPro found at ${GOPRO_IP}"
+    echo "Starting stream..."
+
+    # Stop any existing stream first
+    curl -s "${GOPRO_API}/gopro/camera/stream/stop" > /dev/null 2>&1
+    sleep 1
+    curl -s "${GOPRO_API}/gopro/camera/stream/start" > /dev/null 2>&1
+    sleep 1
+
+    echo "Opening low-latency preview..."
+    ffplay \
+        -fflags nobuffer \
+        -flags low_delay \
+        -framedrop \
+        -strict experimental \
+        -f mpegts \
+        -probesize 1000000 \
+        -analyzeduration 1000000 \
+        -i 'udp://@:8554' \
+        -vf setpts=0 \
+        -an \
+        -window_title "GoPro Webcam" \
+        -loglevel quiet &
+
+    echo $! > "$PID_FILE"
+    echo "GoPro webcam running (PID $!)"
+    echo ""
+    echo "To use as a webcam in Zoom/Meet/etc:"
+    echo "  1. Open OBS"
+    echo "  2. Add source → Window Capture → select 'GoPro Webcam'"
+    echo "  3. Click 'Start Virtual Camera'"
+    echo "  4. In your video app, select 'OBS Virtual Camera'"
+}
+
+stop() {
+    if [ -f "$PID_FILE" ]; then
+        kill "$(cat "$PID_FILE")" 2>/dev/null
+        rm -f "$PID_FILE"
+        echo "Stopped preview"
+    fi
+
+    # Try to stop GoPro stream
+    GOPRO_IP=$(detect_gopro_ip)
+    if [ -n "$GOPRO_IP" ]; then
+        curl -s --connect-timeout 2 "http://${GOPRO_IP}:8080/gopro/camera/stream/stop" > /dev/null 2>&1
+    fi
+    echo "GoPro stream stopped"
+}
+
+status() {
+    if [ -f "$PID_FILE" ] && kill -0 "$(cat "$PID_FILE")" 2>/dev/null; then
+        echo "Running (PID $(cat "$PID_FILE"))"
+    else
+        echo "Not running"
+        rm -f "$PID_FILE" 2>/dev/null
+    fi
+
+    GOPRO_IP=$(detect_gopro_ip)
+    if [ -n "$GOPRO_IP" ]; then
+        echo "GoPro USB interface: ${GOPRO_IP}"
+    else
+        echo "GoPro USB interface: not detected"
+    fi
+}
+
+case "${1:-start}" in
+    start)  start ;;
+    stop)   stop ;;
+    status) status ;;
+    *)      echo "Usage: gopro-webcam [start|stop|status]" ;;
+esac
